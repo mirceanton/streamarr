@@ -27,7 +27,7 @@ func NewHTTPHandler() http.Handler {
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "trigger_track_job",
-		Description: "Trigger a background job that removes audio/subtitle tracks, extracts subtitle tracks, or deletes external subtitle sidecar files from a media file, in order to clear its needs-attention status.",
+		Description: "Trigger a background job that removes audio/subtitle tracks, extracts subtitle tracks, writes the language tag of an audio track (for unknown-language audio), or deletes external subtitle sidecar files from a media file, in order to clear its needs-attention status.",
 	}, triggerTrackJob)
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
@@ -37,7 +37,7 @@ func NewHTTPHandler() http.Handler {
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{
 		Name:        "get_job_status",
-		Description: "Check the status of a job triggered by trigger_track_job (pending, running, done, or failed), including the failure reason if it failed. Jobs run in the background, so poll this until the status is done or failed before re-checking attention reasons or ffprobe output.",
+		Description: "Check the status of a job triggered by trigger_track_job (pending, running, done, or failed), including the failure reason if it failed. Jobs run in the background: pass wait_seconds to block until the job finishes instead of polling, and only re-check attention reasons or ffprobe output once the status is done or failed.",
 	}, getJobStatus)
 
 	mcpsdk.AddTool(server, &mcpsdk.Tool{

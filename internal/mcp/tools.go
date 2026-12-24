@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -125,13 +126,26 @@ var allowedTrackOps = map[string]bool{
 	"remove_subtitle":          true,
 	"extract_subtitle":         true,
 	"delete_external_subtitle": true,
+	"set_language":             true,
 }
+
+// languageCodePattern matches the three-letter ISO 639-2 form that containers
+// store in a stream's language tag.
+var languageCodePattern = regexp.MustCompile(`^[a-z]{3}$`)
+
+const (
+	// maxJobWait caps how long get_job_status may block, so that a call returns
+	// before MCP clients and proxies give up on the request.
+	maxJobWait      = 120 * time.Second
+	jobPollInterval = 500 * time.Millisecond
+)
 
 // TrackOperation describes a single track action within a trigger_track_job call.
 type TrackOperation struct {
-	Type        string `json:"type" jsonschema:"One of: remove_audio, remove_subtitle, extract_subtitle, delete_external_subtitle."`
-	StreamIndex int    `json:"stream_index,omitempty" jsonschema:"ffmpeg stream index of the audio or subtitle track to act on. Required for remove_audio, remove_subtitle, extract_subtitle."`
+	Type        string `json:"type" jsonschema:"One of: remove_audio, remove_subtitle, extract_subtitle, delete_external_subtitle, set_language."`
+	StreamIndex int    `json:"stream_index,omitempty" jsonschema:"ffmpeg stream index of the audio or subtitle track to act on. Required for remove_audio, remove_subtitle, extract_subtitle, set_language."`
 	SourcePath  string `json:"source_path,omitempty" jsonschema:"Path of the external subtitle sidecar file to delete, as returned by get_media_attention_reasons. Required for delete_external_subtitle."`
+	Language    string `json:"language,omitempty" jsonschema:"Three-letter ISO 639-2 code (e.g. eng, fra, jpn) to write as the audio stream's language tag, without re-encoding. Set the language actually spoken in the track. Required for set_language. Not supported for AVI files. Other containers may not be able to store every code (e.g. MOV), in which case the job fails and the file is left unchanged."`
 }
 
 // TriggerTrackJobInput is the input for the trigger_track_job tool.
@@ -165,10 +179,11 @@ func triggerTrackJob(_ context.Context, _ *mcpsdk.CallToolRequest, in TriggerTra
 	}
 
 	audioRemoveCount := 0
+	taggedStreams := map[int]bool{}
 	ops := make([]models.Operation, len(in.Operations))
 	for i, op := range in.Operations {
 		if !allowedTrackOps[op.Type] {
-			return nil, TriggerTrackJobOutput{}, fmt.Errorf("invalid operation type %q: must be one of remove_audio, remove_subtitle, extract_subtitle, delete_external_subtitle", op.Type)
+			return nil, TriggerTrackJobOutput{}, fmt.Errorf("invalid operation type %q: must be one of remove_audio, remove_subtitle, extract_subtitle, delete_external_subtitle, set_language", op.Type)
 		}
 
 		ops[i] = models.Operation{Type: op.Type, StreamIndex: op.StreamIndex}
@@ -195,6 +210,23 @@ func triggerTrackJob(_ context.Context, _ *mcpsdk.CallToolRequest, in TriggerTra
 				return nil, TriggerTrackJobOutput{}, fmt.Errorf("no external subtitle file at path %q on media file %d", op.SourcePath, in.MediaFileID)
 			}
 			ops[i].SourcePath = op.SourcePath
+		case "set_language":
+			// AVI has nowhere to keep the tag: ffmpeg succeeds and drops it.
+			if strings.EqualFold(filepath.Ext(mf.Path), ".avi") {
+				return nil, TriggerTrackJobOutput{}, fmt.Errorf("set_language is not supported for AVI files, which cannot store a stream language tag")
+			}
+			if !hasAudioStream(mf.AudioTracks, op.StreamIndex) {
+				return nil, TriggerTrackJobOutput{}, fmt.Errorf("no audio track with stream index %d on media file %d", op.StreamIndex, in.MediaFileID)
+			}
+			lang := strings.ToLower(strings.TrimSpace(op.Language))
+			if !languageCodePattern.MatchString(lang) || lang == "und" {
+				return nil, TriggerTrackJobOutput{}, fmt.Errorf("invalid language %q for set_language: must be a three-letter ISO 639-2 code such as eng, not und", op.Language)
+			}
+			if taggedStreams[op.StreamIndex] {
+				return nil, TriggerTrackJobOutput{}, fmt.Errorf("more than one set_language operation for stream index %d", op.StreamIndex)
+			}
+			taggedStreams[op.StreamIndex] = true
+			ops[i].Language = lang
 		}
 	}
 
@@ -213,24 +245,31 @@ func triggerTrackJob(_ context.Context, _ *mcpsdk.CallToolRequest, in TriggerTra
 
 // GetJobStatusInput is the input for the get_job_status tool.
 type GetJobStatusInput struct {
-	JobID int64 `json:"job_id" jsonschema:"ID of the job to check, as returned by trigger_track_job."`
+	JobID       int64 `json:"job_id" jsonschema:"ID of the job to check, as returned by trigger_track_job."`
+	WaitSeconds int   `json:"wait_seconds,omitempty" jsonschema:"Block until the job is done or failed, for at most this many seconds (maximum 120; larger values are capped). Omit or 0 to return immediately. If the returned status is still pending or running, call again."`
 }
 
 // GetJobStatusOutput is the output of the get_job_status tool.
 type GetJobStatusOutput struct {
 	JobID       int64      `json:"job_id"`
 	MediaFileID int64      `json:"media_file_id"`
-	Status      string     `json:"status" jsonschema:"One of: pending, running, done, failed. Jobs run asynchronously — poll this until status is done or failed before re-checking attention reasons or ffprobe output."`
+	Status      string     `json:"status" jsonschema:"One of: pending, running, done, failed. Jobs run asynchronously — call again (with wait_seconds) until status is done or failed before re-checking attention reasons or ffprobe output."`
 	Error       string     `json:"error,omitempty" jsonschema:"Failure reason, present only when status is failed."`
 	CreatedAt   time.Time  `json:"created_at"`
 	StartedAt   *time.Time `json:"started_at,omitempty"`
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 }
 
-func getJobStatus(_ context.Context, _ *mcpsdk.CallToolRequest, in GetJobStatusInput) (*mcpsdk.CallToolResult, GetJobStatusOutput, error) {
-	job, err := db.GetJob(in.JobID)
+func getJobStatus(ctx context.Context, _ *mcpsdk.CallToolRequest, in GetJobStatusInput) (*mcpsdk.CallToolResult, GetJobStatusOutput, error) {
+	if in.WaitSeconds < 0 {
+		return nil, GetJobStatusOutput{}, fmt.Errorf("wait_seconds must be >= 0")
+	}
+	// Cap the seconds before converting, so a huge value cannot overflow the duration.
+	wait := time.Duration(min(in.WaitSeconds, int(maxJobWait/time.Second))) * time.Second
+
+	job, err := waitForJob(ctx, in.JobID, wait)
 	if err != nil {
-		return nil, GetJobStatusOutput{}, fmt.Errorf("job %d not found: %w", in.JobID, err)
+		return nil, GetJobStatusOutput{}, err
 	}
 	return nil, GetJobStatusOutput{
 		JobID:       job.ID,
@@ -241,6 +280,34 @@ func getJobStatus(_ context.Context, _ *mcpsdk.CallToolRequest, in GetJobStatusI
 		StartedAt:   job.StartedAt,
 		FinishedAt:  job.FinishedAt,
 	}, nil
+}
+
+// waitForJob returns the job once it is done or failed, or in whatever state it
+// is in after wait has elapsed. It returns early if ctx is canceled.
+func waitForJob(ctx context.Context, jobID int64, wait time.Duration) (*models.Job, error) {
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(jobPollInterval)
+	defer ticker.Stop()
+
+	for {
+		job, err := db.GetJob(jobID)
+		if err != nil {
+			return nil, fmt.Errorf("job %d not found: %w", jobID, err)
+		}
+		if wait <= 0 || job.Status == "done" || job.Status == "failed" {
+			return job, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			// Read once more so the answer is current as of the deadline.
+			wait = 0
+		case <-ticker.C:
+		}
+	}
 }
 
 func hasAudioStream(tracks []models.AudioTrack, idx int) bool {
