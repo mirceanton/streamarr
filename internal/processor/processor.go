@@ -111,6 +111,13 @@ func processJob(jobID int64) {
 			return
 		}
 		tmpPath := mf.Path + ".tmp" + filepath.Ext(mf.Path)
+		// ffmpeg exits successfully even when the container drops the tag, so
+		// check the output before it replaces the original.
+		if err := verifyLanguageTags(tmpPath, setLangOps); err != nil {
+			os.Remove(tmpPath)
+			failJob(jobID, fmt.Sprintf("set-language: %v; file left unchanged", err))
+			return
+		}
 		if err := os.Rename(tmpPath, mf.Path); err != nil {
 			failJob(jobID, fmt.Sprintf("rename temp file after set-language: %v", err))
 			return
@@ -381,6 +388,31 @@ func buildSetLanguageCommand(inputPath string, ops []models.Operation) (*exec.Cm
 	tmpPath := inputPath + ".tmp" + filepath.Ext(inputPath)
 	args = append(args, tmpPath)
 	return exec.Command("ffmpeg", args...), nil
+}
+
+// verifyLanguageTags checks that each set_language operation's tag is present in
+// the file at path.
+func verifyLanguageTags(path string, ops []models.Operation) error {
+	audioTracks, subtitleTracks, err := scanner.Probe(path)
+	if err != nil {
+		return fmt.Errorf("verify language tags: %w", err)
+	}
+
+	languages := make(map[int]string)
+	for _, t := range audioTracks {
+		languages[t.StreamIndex] = t.Language
+	}
+	for _, t := range subtitleTracks {
+		languages[t.StreamIndex] = t.Language
+	}
+
+	for _, op := range ops {
+		if !strings.EqualFold(languages[op.StreamIndex], op.Language) {
+			return fmt.Errorf("the %s container did not keep language %q on stream %d",
+				filepath.Ext(path), op.Language, op.StreamIndex)
+		}
+	}
+	return nil
 }
 
 // convertAudio executes a convert_audio operation, replacing the source file with the converted output.

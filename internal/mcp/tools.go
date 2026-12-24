@@ -145,7 +145,7 @@ type TrackOperation struct {
 	Type        string `json:"type" jsonschema:"One of: remove_audio, remove_subtitle, extract_subtitle, delete_external_subtitle, set_language."`
 	StreamIndex int    `json:"stream_index,omitempty" jsonschema:"ffmpeg stream index of the audio or subtitle track to act on. Required for remove_audio, remove_subtitle, extract_subtitle, set_language."`
 	SourcePath  string `json:"source_path,omitempty" jsonschema:"Path of the external subtitle sidecar file to delete, as returned by get_media_attention_reasons. Required for delete_external_subtitle."`
-	Language    string `json:"language,omitempty" jsonschema:"Three-letter ISO 639-2 code (e.g. eng, fra, jpn) to write as the audio stream's language tag, without re-encoding. Set the language actually spoken in the track. Required for set_language. Not supported for AVI files."`
+	Language    string `json:"language,omitempty" jsonschema:"Three-letter ISO 639-2 code (e.g. eng, fra, jpn) to write as the audio stream's language tag, without re-encoding. Set the language actually spoken in the track. Required for set_language. Not supported for AVI files. Other containers may not be able to store every code (e.g. MOV), in which case the job fails and the file is left unchanged."`
 }
 
 // TriggerTrackJobInput is the input for the trigger_track_job tool.
